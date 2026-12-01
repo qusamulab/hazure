@@ -26,7 +26,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
 
-from hazure._core.fanout import check_columns, fit_columns, join_all, run_columns
+from hazure._core.fanout import fit_columns, join_all, resolve_input, run_columns
 from hazure._core.persist import Persistent
 from hazure._core.series import TimeSeries
 
@@ -216,10 +216,10 @@ class Component(Persistent, ABC):
                 f"or use fit_{self._verb}()."
             )
             raise RuntimeError(msg)
-        ts = check_columns(self, ts)
-        if self.is_multivariate or ts.is_univariate:
-            return self._compute(ts)
-        return run_columns(self, self._column_models, ts)
+        model, ts = resolve_input(self, ts)
+        if model.is_multivariate or ts.is_univariate:
+            return model._compute(ts)
+        return run_columns(model, model._column_models, ts)
 
     # -- native-facing plumbing --------------------------------------------
 

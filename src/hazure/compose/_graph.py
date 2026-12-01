@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
 from hazure._core.series import TimeSeries
 from hazure.compose._base import (
@@ -60,6 +60,7 @@ class _Plan:
 
     order: list[str] = field(default_factory=list)
     terminal: str = ""
+    nodes: tuple[Node, ...] = ()
 
 
 class Graph(_Composite):
@@ -127,7 +128,14 @@ class Graph(_Composite):
         _Plan
             The execution order and the terminal node's name.
         """
-        if self._plan is not None:
+        if (
+            self._plan is not None
+            and len(self.nodes) == len(self._plan.nodes)
+            and all(
+                node is previous
+                for node, previous in zip(self.nodes, self._plan.nodes, strict=True)
+            )
+        ):
             return self._plan
 
         names = self._validate()
@@ -142,7 +150,7 @@ class Graph(_Composite):
             )
             raise ValueError(msg)
 
-        self._plan = _Plan(order=order, terminal=unconsumed[0])
+        self._plan = _Plan(order=order, terminal=unconsumed[0], nodes=tuple(self.nodes))
         return self._plan
 
     def _validate(self) -> list[str]:
@@ -218,6 +226,31 @@ class Graph(_Composite):
     def named_nodes(self) -> dict[str, Component]:
         """Return the nodes as a mapping, for reaching a fitted sub-component."""
         return {node.name: node.model for node in self.nodes}
+
+    def set_params(self, **params: Any) -> Self:
+        """Validate replacement wiring. Fit trainable graphs again after rewiring."""
+        if "nodes" not in params:
+            return super().set_params(**params)
+        replacement = type(self)(params.pop("nodes"))
+        replacement.set_params(**params)
+        self.nodes = replacement.nodes
+        self._plan = replacement._plan
+        self._fitted = False
+        self._feature_names = None
+        return self
+
+    def _stored(self) -> dict[str, Any]:
+        state = super()._stored()
+        state["nodes"] = [
+            {"name": n.name, "model": n.model, "inputs": n.inputs, "columns": n.columns}
+            for n in self.nodes
+        ]
+        return state
+
+    @classmethod
+    def _from_stored(cls, state: dict[str, Any]) -> Self:
+        nodes = [Node(**record) for record in state["nodes"]]
+        return super()._from_stored({**state, "nodes": nodes})
 
     def clone(self) -> Graph:
         """Return an unfitted copy whose nodes hold themselves fresh clones.

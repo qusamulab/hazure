@@ -9,7 +9,7 @@ import numpy as np
 
 from hazure._core import Component, Detector, TimeSeries
 from hazure._core.detector import _FRAME_LABEL
-from hazure._core.fanout import check_columns, join_all
+from hazure._core.fanout import join_all, resolve_input
 from hazure.compose import Graph, Pipeline
 from hazure.events.interval import _timestamp_to_ns
 from hazure.scorers import AsScorer
@@ -120,7 +120,7 @@ def _trace(model: Component, ts: TimeSeries) -> Explanation:
     """Follow the same composition and column routing as component execution."""
     if not model.fitted:
         raise RuntimeError(f"{type(model).__name__} must be fitted before explanation.")
-    ts = check_columns(model, ts)
+    model, ts = resolve_input(model, ts)
     if not model.is_multivariate and not ts.is_univariate:
         parts = {
             name: _trace(

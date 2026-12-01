@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from hazure._core.component import Component
     from hazure._core.series import TimeSeries
 
-__all__ = ["check_columns", "fit_columns", "join_all", "run_columns"]
+__all__ = ["fit_columns", "join_all", "resolve_input", "run_columns"]
 
 
 def fit_columns(template: Component, ts: TimeSeries) -> dict[str, Component]:
@@ -75,8 +75,8 @@ def run_columns(
     return join_all(parts)
 
 
-def check_columns(component: Component, ts: TimeSeries) -> TimeSeries:
-    """Reconcile an input's columns with the ones training saw.
+def resolve_input(component: Component, ts: TimeSeries) -> tuple[Component, TimeSeries]:
+    """Resolve the fitted component and input for the offered columns.
 
     Parameters
     ----------
@@ -87,8 +87,9 @@ def check_columns(component: Component, ts: TimeSeries) -> TimeSeries:
 
     Returns
     -------
-    TimeSeries
-        ``ts``, reordered to the training layout for a multivariate component.
+    Component, TimeSeries
+        The column's fitted copy for a single-column subset, or the component
+        itself. Multivariate input is reordered to the training layout.
 
     Raises
     ------
@@ -98,7 +99,7 @@ def check_columns(component: Component, ts: TimeSeries) -> TimeSeries:
     """
     learned = component.feature_names
     if learned is None:
-        return ts
+        return component, ts
     models = component._column_models
     name = type(component).__name__
 
@@ -110,7 +111,9 @@ def check_columns(component: Component, ts: TimeSeries) -> TimeSeries:
                 f"for {missing}."
             )
             raise ValueError(msg)
-        return ts
+        if ts.is_univariate:
+            return models[ts.columns[0]], ts
+        return component, ts
 
     if component.is_multivariate:
         missing = [c for c in learned if c not in ts.columns]
@@ -122,8 +125,8 @@ def check_columns(component: Component, ts: TimeSeries) -> TimeSeries:
             raise ValueError(msg)
         # Reorder to the training layout; extra columns are dropped, since the
         # model has no coefficients for them.
-        return ts.select(learned)
-    return ts
+        return component, ts.select(learned)
+    return component, ts
 
 
 def join_all(parts: Iterable[TimeSeries]) -> TimeSeries:

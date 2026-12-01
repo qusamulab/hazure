@@ -21,7 +21,7 @@ import pytest
 from hazure import Detector, Pipeline, Stream, TimeSeries, detectors
 from hazure.scorers import DeviationScorer
 from hazure.thresholds import FixedThreshold, IqrThreshold
-from hazure.transformers import RollingAggregate
+from hazure.transformers import CustomizedTransformer, RollingAggregate
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -156,7 +156,8 @@ def test_a_forward_looking_component_cannot_agree_with_its_batch_answer(
     assert not np.isnan(expected).all(), name
 
 
-def test_prime_refuses_a_forward_looking_component() -> None:
+@pytest.mark.parametrize("history", [24, 120, 240])
+def test_prime_refuses_a_forward_looking_component(history: int) -> None:
     """A centred window needs the future, and no buffer length supplies it.
 
     The last row of the primed history has no future in either the batch pass or
@@ -165,7 +166,7 @@ def test_prime_refuses_a_forward_looking_component() -> None:
     """
     series = noisy(120)
     with pytest.raises(ValueError, match="cannot be streamed: it reads"):
-        Stream(detectors.hampel(window=11), history=24).prime(series)
+        Stream(detectors.hampel(window=11), history=history).prime(series)
 
 
 def test_a_forward_looking_component_can_still_be_streamed_without_the_check() -> None:
@@ -229,6 +230,11 @@ def test_streaming_an_unfitted_component_is_refused() -> None:
     stream = Stream(detectors.spike(window=6), history=12)
     with pytest.raises(RuntimeError, match="must be fitted"):
         stream.update("2024-01-01T00:00", {"rps": 100.0})
+    assert stream.n_seen == 0
+    assert stream.columns is None
+    assert stream.buffer.n_rows == 0
+    stream.component.fit(noisy(100))
+    assert np.isnan(stream.update("2024-01-01T00:00", {"rps": 100.0}))
 
 
 def test_priming_an_unfitted_component_is_refused() -> None:
@@ -267,8 +273,17 @@ def test_prime_can_skip_the_check() -> None:
     assert stream.buffer.n_rows == 5
 
 
-def test_prime_skips_the_check_when_nothing_was_truncated() -> None:
-    """Nothing was dropped, so there is no shorter answer to disagree with."""
+def test_failed_prime_preserves_live_buffer() -> None:
+    series = noisy(100)
+    stream = Stream(detectors.spike(window=24).fit(series), history=5)
+    stream.prime(series.iloc[:30], check=False)
+    before = stream.to_dict()
+    with pytest.raises(ValueError, match="too short"):
+        stream.prime(series)
+    assert stream.to_dict() == before
+
+
+def test_prime_accepts_a_causal_model_when_nothing_was_truncated() -> None:
     series = noisy(30)
     detector = detectors.spike(window=24).fit(series)
     stream = Stream(detector, history=1000).prime(series)
@@ -544,6 +559,41 @@ def test_update_many_accepts_an_empty_batch() -> None:
 
     assert len(verdicts) == 0
     assert stream.n_seen == 100
+
+
+def test_a_failed_chunk_can_be_corrected_and_retried() -> None:
+    def positive(values: np.ndarray) -> np.ndarray:
+        if (values < 0).any():
+            raise ValueError("negative observation")
+        return values
+
+    stream = Stream(CustomizedTransformer(positive), history=2)
+    assert stream.update(0, {"x": 1}) == 1
+    chunk = TimeSeries.from_arrays(np.array([1, 2]), np.array([2, -1]), ["x"])
+    with pytest.raises(ValueError, match="negative observation"):
+        stream.update_many(chunk)
+    assert stream.n_seen == 1
+    np.testing.assert_array_equal(stream.buffer.time, [0])
+    got = stream.update_many(chunk.wrap(np.array([2, 3])))
+    np.testing.assert_array_equal(got.values[:, 0], [2, 3])
+
+
+def test_update_many_preserves_a_single_output_name_from_multiple_inputs() -> None:
+    data = two_columns()
+    model = detectors.pca(k=1).fit(data.iloc[:150])
+    stream = Stream(model, history=12)
+    expected = model.detect(data.iloc[150:])
+    pd.testing.assert_frame_equal(
+        stream.update_many(data.iloc[150:150]), expected.iloc[:0], check_freq=False
+    )
+    stream.prime(data.iloc[:150])
+    old_state = stream.to_dict()
+    del old_state["state"]["_output_columns"]
+    stream = Stream.from_dict(old_state)
+    for chunk in (data.iloc[150:150], data.iloc[150:]):
+        pd.testing.assert_frame_equal(
+            stream.update_many(chunk), expected.loc[chunk.index], check_freq=False
+        )
 
 
 # -- serialisation ----------------------------------------------------------
