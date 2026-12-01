@@ -77,6 +77,23 @@ def test_graph_records_each_branch_and_the_aggregated_verdict() -> None:
     assert row["output"] == {"anomaly": 1}
 
 
+@pytest.mark.parametrize("previous_fit", [False, True])
+def test_single_column_uses_its_latest_fitted_detector(previous_fit: bool) -> None:
+    train = TimeSeries.from_arrays(np.arange(6), [[1, 100], [2, 101]] * 3, ["a", "b"])
+    model = detectors.iqr()
+    if previous_fit:
+        model.fit(train.select("a"))
+    model.fit(train)
+    actual = train.wrap(np.array([[1, 100], [1, 200]] * 3))
+    one = actual.select("b")
+    expected = model.detect(actual).select("b")
+    np.testing.assert_array_equal(expected.values[:, 0], [0, 1] * 3)
+    np.testing.assert_array_equal(model.detect(one).values, expected.values)
+    detail = explain(model, one)
+    np.testing.assert_array_equal(detail.output.values, expected.values)
+    assert detail.at(0)["steps"]["threshold"]["output"] == {"b": 0}
+
+
 def test_pipeline_records_the_series_fed_to_each_successive_step() -> None:
     model = Pipeline([("lag", Retrospect(n_steps=2)), ("cut", FixedThreshold(high=5))])
     data = series([0, 9, 0, 0])

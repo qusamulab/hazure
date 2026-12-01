@@ -36,6 +36,7 @@ score to the threshold.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import suppress
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -160,10 +161,17 @@ class Stream(Persistent):
     _time: NDArray[np.int64]
     _values: NDArray[np.float64]
     _columns: tuple[str, ...] | None = None
+    _output_columns: tuple[str, ...] | None = None
     _seen: int = 0
 
     #: The buffer is state, not cache: a stored stream resumes where it left off.
-    _persisted: ClassVar[tuple[str, ...]] = ("_time", "_values", "_columns", "_seen")
+    _persisted: ClassVar[tuple[str, ...]] = (
+        "_time",
+        "_values",
+        "_columns",
+        "_output_columns",
+        "_seen",
+    )
 
     def __init__(self, component: Component, history: int | str | timedelta) -> None:
         _check_component(component)
@@ -196,9 +204,9 @@ class Stream(Persistent):
             the buffer is assembled from many separate observations and has no
             single origin to return to.
         """
-        return TimeSeries.from_arrays(
-            self._time, self._values, self._columns or ("value",)
-        )
+        columns = self._columns or ("value",)
+        values = self._values if self._time.size else np.empty((0, len(columns)))
+        return TimeSeries.from_arrays(self._time, values, columns)
 
     # -- filling ------------------------------------------------------------
 
@@ -271,16 +279,18 @@ class Stream(Persistent):
         ValueError: Stream(history=5) is too short for Detector(...): ...
         """
         ts = TimeSeries.from_any(data)
-        self._columns = _resolve_columns(self.component, ts.columns)
-        ordered = ts.select(self._columns)
+        ordered = ts.select(_resolve_columns(self.component, ts.columns))
 
         keep = self._retained(ordered.time)
-        self._time = np.ascontiguousarray(ordered.time[keep])
+        retained = ordered.time[keep]
+        names = (
+            self._check_the_buffer_reproduces(ordered, len(retained)) if check else None
+        )
+        self._columns = ordered.columns
+        self._output_columns = names
+        self._time = np.ascontiguousarray(retained)
         self._values = np.ascontiguousarray(ordered.values[keep])
         self._seen = ordered.n_rows
-
-        if check:
-            self._check_the_buffer_reproduces(ordered)
         return self
 
     def _retained(self, time: NDArray[np.int64]) -> slice:
@@ -296,7 +306,9 @@ class Stream(Persistent):
             start = int(np.searchsorted(time, time[-1] - span, side="left"))
         return slice(start, time.shape[0])
 
-    def _check_the_buffer_reproduces(self, full: TimeSeries) -> None:
+    def _check_the_buffer_reproduces(
+        self, full: TimeSeries, retained: int
+    ) -> tuple[str, ...]:
         """Verify that streaming would reproduce the batch answer, and say why not.
 
         Parameters
@@ -304,6 +316,8 @@ class Stream(Persistent):
         full
             Everything :meth:`prime` was given, already narrowed to the
             component's columns.
+        retained
+            Number of observations in the proposed buffer.
 
         Raises
         ------
@@ -327,17 +341,19 @@ class Stream(Persistent):
         a buffer that is too short fails every probe and the shortest explanation is
         the right one.
         """
-        batch = self.component.run(full).values
-        probes = _probe_positions(full.n_rows, self._time.shape[0])
+        result = self.component.run(full)
+        batch = result.values
+        probes = _probe_positions(full.n_rows)
         for position in probes:
             streamed = self.component.run(self._up_to(full, position)).values[-1]
             if np.allclose(batch[position], streamed, equal_nan=True):
                 continue
             raise ValueError(
-                self._explain(full, position, batch[position], streamed)
+                self._explain(full, retained, batch[position], streamed)
                 if position == full.n_rows - 1
-                else self._explain_forward(full, position, batch[position], streamed)
+                else self._explain_forward(position, batch[position], streamed)
             )
+        return result.columns
 
     def _up_to(self, full: TimeSeries, position: int) -> TimeSeries:
         """Return the buffer as it would stand with ``position`` the newest row."""
@@ -348,14 +364,14 @@ class Stream(Persistent):
     def _explain(
         self,
         full: TimeSeries,
-        position: int,
+        retained: int,
         expected: NDArray[np.float64],
         got: NDArray[np.float64],
     ) -> str:
         """Describe a buffer that does not reach far enough back."""
         return (
             f"Stream(history={self.history!r}) is too short for "
-            f"{self.component!r}: it retains {self._time.shape[0]} of "
+            f"{self.component!r}: it retains {retained} of "
             f"the {full.n_rows} observations primed, and over that buffer the last "
             f"observation comes out as {_render(got)} rather than the "
             f"{_render(expected)} the full history gives it. The component looks "
@@ -366,7 +382,6 @@ class Stream(Persistent):
 
     def _explain_forward(
         self,
-        full: TimeSeries,
         position: int,
         expected: NDArray[np.float64],
         got: NDArray[np.float64],
@@ -376,9 +391,8 @@ class Stream(Persistent):
             f"{self.component!r} cannot be streamed: it reads "
             f"observations that come *after* the one it is judging. Row {position} "
             f"of the primed history comes out as {_render(expected)} when the whole "
-            f"series is available and {_render(got)} when only the "
-            f"{self._time.shape[0]} observations up to it are — and only the second "
-            f"is knowable live. Raising history will not help; a centred window, or "
+            f"series is available and {_render(got)} using only observations "
+            f"through that row. Raising history will not help; a centred window, or "
             f"the right-hand window of a double rolling aggregate, needs the future. "
             f"Use a component that looks only backwards, or accept the delay by "
             f"holding each observation back until its window has filled."
@@ -439,27 +453,10 @@ class Stream(Persistent):
         itself here. :meth:`prime` catches that.
         """
         stamp = _timestamp_to_ns(time)
-        if self._time.shape[0] and stamp <= int(self._time[-1]):
-            msg = (
-                f"Stream.update() went backwards: {_render_stamp(stamp)} is not "
-                f"after the newest buffered observation "
-                f"{_render_stamp(int(self._time[-1]))}. A stream has to be fed in "
-                f"time order; buffer out-of-order arrivals and pass them with "
-                f"update_many() once they are sorted."
-            )
-            raise ValueError(msg)
-
-        row = self._row(values)
-        self._time = np.append(self._time, stamp)
-        self._values = np.vstack([self._values, row]) if self._values.size else row
-        self._seen += 1
-
-        keep = self._retained(self._time)
-        self._time = self._time[keep]
-        self._values = self._values[keep]
-
-        result = self.component.run(self.buffer)
-        last = result.values[-1]
+        columns, row = self._row(values)
+        sample = TimeSeries.from_arrays(np.asarray([stamp]), row, columns)
+        result: TimeSeries = self._consume(sample)
+        last = result.values[0]
         if result.n_columns == 1:
             return float(last[0])
         return {name: float(last[i]) for i, name in enumerate(result.columns)}
@@ -497,36 +494,57 @@ class Stream(Persistent):
         update : The same, one observation at a time.
         """
         ts = TimeSeries.from_any(data)
-        if self._columns is None:
-            self._columns = _resolve_columns(self.component, ts.columns)
-        ordered = ts.select(self._columns)
+        columns = self._columns or _resolve_columns(self.component, ts.columns)
+        ordered = ts.select(columns)
+        if not ordered.n_rows:
+            names = self._output_columns
+            if names is None and self.component.fitted:
+                # A cold stream or an older snapshot has no recorded verdict.
+                # Some components need observations to determine their schema.
+                context = self.buffer if self._time.size else ordered
+                with suppress(ValueError, IndexError):
+                    names = self.component.run(context).columns
+            width = len(names) if names is not None else 1
+            empty = ts.wrap(np.empty((0, width)), names).to_native()
+            self._columns = columns
+            return empty
+        return self._consume(ordered)
 
-        verdicts: list[list[float]] = []
-        names: tuple[str, ...] = ()
-        for position in range(ordered.n_rows):
-            verdict = self.update(
-                int(ordered.time[position]),
-                {
-                    name: float(ordered.values[position, i])
-                    for i, name in enumerate(ordered.columns)
-                },
-            )
-            if isinstance(verdict, dict):
-                names = tuple(verdict)
-                verdicts.append(list(verdict.values()))
-            else:
-                verdicts.append([verdict])
+    def _consume(self, data: TimeSeries) -> Any:
+        """Commit a non-empty chunk once its verdicts are ready in the input backend."""
+        times, values = self._time, self._values
+        names: tuple[str, ...] | None = None
+        verdicts: list[NDArray[np.float64]] = []
+        for stamp, row in zip(data.time, data.values, strict=True):
+            if times.size and stamp <= times[-1]:
+                msg = (
+                    f"Stream.update() went backwards: {_render_stamp(int(stamp))} "
+                    f"is not after the newest buffered observation "
+                    f"{_render_stamp(int(times[-1]))}. A stream has to be fed in "
+                    f"time order; buffer out-of-order arrivals and pass them with "
+                    f"update_many() once they are sorted."
+                )
+                raise ValueError(msg)
+            times = np.append(times, stamp)
+            values = np.vstack((values, row)) if values.size else row[None, :]
+            keep = self._retained(times)
+            times, values = times[keep], values[keep]
+            buffer = TimeSeries.from_arrays(times, values, data.columns)
+            result = self.component.run(buffer)
+            names = result.columns
+            verdicts.append(result.values[-1].copy())
 
-        if not verdicts:
-            return ts.wrap(np.empty((0, 1), dtype=np.float64)).to_native()
-        matrix = np.asarray(verdicts, dtype=np.float64)
-        return ts.wrap(matrix, names or None).to_native()
+        output = data.wrap(np.stack(verdicts), names).to_native()
+        self._time, self._values = times, values
+        self._columns, self._output_columns = data.columns, names
+        self._seen += data.n_rows
+        return output
 
     def _row(
         self,
         values: float | Mapping[str, float] | Sequence[float] | NDArray[np.float64],
-    ) -> NDArray[np.float64]:
-        """Read one observation as a ``(1, n_columns)`` row, fixing the columns.
+    ) -> tuple[tuple[str, ...], NDArray[np.float64]]:
+        """Read one observation as column names and a ``(1, n_columns)`` row.
 
         Parameters
         ----------
@@ -535,8 +553,8 @@ class Stream(Persistent):
 
         Returns
         -------
-        numpy.ndarray
-            The observation, ordered to match :attr:`columns`.
+        tuple of str, numpy.ndarray
+            The column names and the observation in that order.
 
         Raises
         ------
@@ -546,30 +564,28 @@ class Stream(Persistent):
             It names or counts columns differently from what is being tracked.
         """
         if isinstance(values, float | int | np.number) and not isinstance(values, bool):
-            self._columns = self._columns or self._invented_columns(1)
-            if len(self._columns) != 1:
+            columns = self._columns or self._invented_columns(1)
+            if len(columns) != 1:
                 msg = (
                     f"Stream.update() was given one number, but this component "
-                    f"tracks {list(self._columns)}. Pass a mapping from column "
+                    f"tracks {list(columns)}. Pass a mapping from column "
                     f"name to value."
                 )
                 raise ValueError(msg)
-            return np.array([[float(values)]], dtype=np.float64)
+            return columns, np.array([[float(values)]], dtype=np.float64)
 
         if isinstance(values, Mapping):
             mapping = {str(name): float(item) for name, item in values.items()}
-            self._columns = self._columns or _resolve_columns(
-                self.component, tuple(mapping)
-            )
-            missing = [name for name in self._columns if name not in mapping]
+            columns = self._columns or _resolve_columns(self.component, tuple(mapping))
+            missing = [name for name in columns if name not in mapping]
             if missing:
                 msg = (
                     f"Stream.update() is missing {missing}; this component tracks "
-                    f"{list(self._columns)}."
+                    f"{list(columns)}."
                 )
                 raise ValueError(msg)
-            return np.array(
-                [[mapping[name] for name in self._columns]], dtype=np.float64
+            return columns, np.array(
+                [[mapping[name] for name in columns]], dtype=np.float64
             )
 
         try:
@@ -581,14 +597,14 @@ class Stream(Persistent):
             )
             raise TypeError(msg) from error
 
-        self._columns = self._columns or self._invented_columns(row.shape[1])
-        if row.shape[1] != len(self._columns):
+        columns = self._columns or self._invented_columns(row.shape[1])
+        if row.shape[1] != len(columns):
             msg = (
                 f"Stream.update() was given {row.shape[1]} values, but this "
-                f"component tracks {len(self._columns)}: {list(self._columns)}."
+                f"component tracks {len(columns)}: {list(columns)}."
             )
             raise ValueError(msg)
-        return row
+        return columns, row
 
     def _invented_columns(self, count: int) -> tuple[str, ...]:
         """Name columns for a caller who passed bare numbers rather than a mapping.
@@ -633,15 +649,13 @@ class Stream(Persistent):
 _PROBES = 4
 
 
-def _probe_positions(n_rows: int, retained: int) -> list[int]:
+def _probe_positions(n_rows: int) -> list[int]:
     """Choose the rows :meth:`Stream.prime` compares batch against streamed.
 
     Parameters
     ----------
     n_rows
         How many observations were primed.
-    retained
-        How many of them the buffer kept.
 
     Returns
     -------
@@ -655,20 +669,17 @@ def _probe_positions(n_rows: int, retained: int) -> list[int]:
     as that rather than as a component reading forward — it fails every probe, and
     the newest one carries the more useful explanation.
 
-    Interior probes are spread over the back half of the primed history. A probe
-    needs the buffer behind it to be full, or the disagreement it finds is about
-    the warm-up rather than about the component; and it needs rows after it, or it
-    is the newest row again under another name.
+    When the buffer holds the entire history, every prefix contains all past
+    observations for its final row. Such prefixes can still reveal a dependency
+    on future observations.
     """
     if n_rows < 2:
         return []
     positions = [n_rows - 1]
-    earliest = max(retained - 1, 1)
     for step in range(1, _PROBES + 1):
-        # 0.95, 0.85, 0.75, 0.65 of the way through: far enough in to have a full
-        # buffer behind, far enough from the end to have a future ahead.
+        # Keep at least three timestamps so regular frequency can be inferred.
         position = int(n_rows * (1.0 - 0.1 * step)) - 1
-        if earliest <= position < n_rows - 1 and position not in positions:
+        if 2 <= position < n_rows - 1 and position not in positions:
             positions.append(position)
     return positions
 

@@ -6,13 +6,23 @@ than at an algorithm.
 
 from __future__ import annotations
 
+import json
 from typing import ClassVar
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from hazure import Aggregator, Detector, Scorer, Threshold, TimeSeries, Transformer
+from hazure import (
+    Aggregator,
+    Detector,
+    Scorer,
+    Stream,
+    Threshold,
+    TimeSeries,
+    Transformer,
+    detectors,
+)
 from hazure.compose import SOURCE, Graph, Node, Pipeline
 from hazure.transformers import double_rolling, rolling
 from tests.helpers import BACKENDS, make_native
@@ -306,6 +316,40 @@ def test_a_pipeline_renders_as_mermaid() -> None:
 def test_a_graph_accepts_a_mapping_of_nodes() -> None:
     graph = Graph({"only": Node("only", Smooth())})
     assert graph.output_kind == "series"
+
+
+def test_replacing_nodes_revalidates_the_wiring(stepped: pd.Series) -> None:
+    graph = Graph([Node("old", Smooth())])
+    replacement = Node("new", detectors.limits(high=6))
+    graph.set_params(nodes={"new": replacement}, new__threshold__high=5)
+    assert graph.terminal is replacement.model
+    pd.testing.assert_series_equal(
+        graph.detect(stepped), detectors.limits(high=5).detect(stepped)
+    )
+    with pytest.raises(ValueError, match="exactly one output"):
+        graph.set_params(nodes=[replacement, Node("other", Smooth())])
+    assert graph.terminal is replacement.model
+    graph.nodes[:] = [Node("updated", Smooth())]
+    assert graph.terminal is graph.nodes[0].model
+
+
+def test_graph_stream_round_trip_keeps_wiring_and_fitted_nodes() -> None:
+    from hazure.ensemble import OrAggregator
+
+    data = TimeSeries.from_arrays(np.arange(8), [[1, 100], [2, 105]] * 4, ["a", "b"])
+    graph = Graph(
+        [
+            Node("combined", OrAggregator(), inputs=("a_limit", "b_iqr")),
+            Node("a_limit", detectors.limits(high=6), columns=(["a"],)),
+            Node("b_iqr", detectors.iqr(), columns=(["b"],)),
+        ]
+    ).fit(data)
+    stream = Stream(graph, history=4).prime(data)
+    resumed = Stream.from_dict(json.loads(json.dumps(stream.to_dict())))
+    assert resumed.component.to_dict() == graph.to_dict()
+    assert resumed.n_seen == stream.n_seen
+    for stamp, row, expected in [(8, [1, 100], 0), (9, [1, 500], 1), (10, [9, 100], 1)]:
+        assert resumed.update(stamp, row) == stream.update(stamp, row) == expected
 
 
 def test_a_detector_node_makes_the_graph_a_detector(stepped: pd.Series) -> None:

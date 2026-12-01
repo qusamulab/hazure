@@ -177,9 +177,14 @@ class Persistent(Configurable):
             )
             raise TypeError(msg)
         decoded = {name: _decode(value) for name, value in dict(state).items()}
-        names = resolved._parameter_names()
-        component = resolved(**{n: v for n, v in decoded.items() if n in names})
-        for name, value in decoded.items():
+        return resolved._from_stored(decoded)
+
+    @classmethod
+    def _from_stored(cls: type[_P], state: dict[str, Any]) -> _P:
+        """Construct from decoded parameters and restore learned attributes."""
+        names = cls._parameter_names()
+        component = cls(**{n: v for n, v in state.items() if n in names})
+        for name, value in state.items():
             if name not in names:
                 setattr(component, name, value)
         return component
