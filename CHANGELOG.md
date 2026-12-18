@@ -21,6 +21,18 @@ say so.
 - A monitoring workflow guide connecting comparison, explanation and live
   notification decisions.
 
+### Changed
+
+- `Stream.update_many` assembles each batch once and evaluates only the retained
+  history available at each timestamp. Priming copies just the retained rows.
+- Metrics check timestamps once per pair of frames. F1 reuses the same point
+  masks or event intersection for precision and recall.
+
+### Fixed
+
+- `Stream` rejects non-positive duration objects and preserves NumPy time spans
+  across JSON round trips. Integer nanosecond durations retain full precision.
+
 ## 0.2.0 — 2026-09-25
 
 A redesign of the public API and of the core. **This release breaks almost every
