@@ -7,6 +7,7 @@ size of the level change at each breakpoint, and zero everywhere else.
 from __future__ import annotations
 
 import itertools
+import math
 import warnings
 from abc import abstractmethod
 from typing import TYPE_CHECKING, ClassVar, Literal
@@ -14,6 +15,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal
 import numpy as np
 
 from hazure._core import Scorer
+from hazure._core.stats import MAD_SCALE
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -154,3 +156,63 @@ def _change_sizes(
         )
     change = np.abs(np.diff(levels))
     return np.nan_to_num(change, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def _default_penalty(values: NDArray[np.float64], cost: Cost) -> float:
+    """Derive a BIC-style penalty from the roughness of the series.
+
+    Parameters
+    ----------
+    values
+        The series.
+    cost
+        Which cost the penalty has to be commensurate with.
+
+    Returns
+    -------
+    float
+        The penalty. Zero for a series with no observed variation, which then
+        yields no breakpoints because no segment can reduce a cost of zero.
+    """
+    observed = values[~np.isnan(values)]
+    n = observed.shape[0]
+    if n < 3:
+        return 0.0
+    differences = np.abs(np.diff(observed))
+    # Differencing removes the level, so the changes being looked for cannot
+    # inflate the noise estimate that decides how many of them are real; the
+    # median makes the estimate immune to the jumps themselves; and the two
+    # constants put a median absolute deviation of a difference onto the scale of
+    # a standard deviation of the series.
+    sigma = MAD_SCALE * float(np.median(differences)) / math.sqrt(2.0)
+    if sigma <= 0.0:
+        return 0.0
+    # Two parameters per extra segment — where the change happened and the level
+    # after it — hence the factor of two on the per-parameter log(n).
+    span = 2.0 * math.log(n)
+    return sigma * sigma * span if cost == "l2" else sigma * span
+
+
+def _resolve_penalty(
+    penalty: float | None, values: NDArray[np.float64], cost: Cost
+) -> float:
+    """Settle on the penalty a search will charge per segment.
+
+    Parameters
+    ----------
+    penalty
+        The penalty asked for, or None to derive one from the data.
+    values
+        The series, consulted only when nothing was asked for.
+    cost
+        Which cost the derived penalty has to be commensurate with.
+
+    Returns
+    -------
+    float
+        The penalty to charge. A supplied value is taken as given, so a caller
+        who has calibrated one is never second-guessed by the data.
+    """
+    if penalty is None:
+        return _default_penalty(values, cost)
+    return float(penalty)

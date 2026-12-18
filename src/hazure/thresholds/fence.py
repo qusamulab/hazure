@@ -8,10 +8,12 @@ and an unknown fence makes every label unknown.
 from __future__ import annotations
 
 import math
+from abc import abstractmethod
 from typing import TYPE_CHECKING
 
 import numpy as np
 
+from hazure._core import Threshold
 from hazure._core.stats import MAD_SCALE
 
 if TYPE_CHECKING:
@@ -34,9 +36,40 @@ Factor = float | None
 FactorSpec = Factor | tuple[Factor, Factor]
 
 
-# ---------------------------------------------------------------------------
-# shared helpers
-# ---------------------------------------------------------------------------
+class _FittedFence(Threshold):
+    """Apply the two cut-offs fitted by a threshold policy."""
+
+    low_: float
+    high_: float
+
+    @abstractmethod
+    def _learn(self, ts: TimeSeries) -> None:
+        """Learn the cut-offs for a single score column."""
+
+    def _compute(self, ts: TimeSeries) -> TimeSeries:
+        return ts.wrap(_label(ts.values[:, 0], self.low_, self.high_))
+
+
+class _FactorFence(_FittedFence):
+    """Offset a reference interval by a multiple of its estimated spread."""
+
+    def __init__(self, factor: FactorSpec = 3.0) -> None:
+        _factors(factor, "factor")
+        self.factor = factor
+
+    def _learn(self, ts: TimeSeries) -> None:
+        low_factor, high_factor = _factors(self.factor, "factor")
+        observed = _valid(ts)
+        if observed.size == 0:
+            self.low_ = self.high_ = math.nan
+            return
+        low, high, spread = self._reference(observed)
+        self.low_ = _bound(low, spread, low_factor, upper=False)
+        self.high_ = _bound(high, spread, high_factor, upper=True)
+
+    @abstractmethod
+    def _reference(self, observed: NDArray[np.float64]) -> tuple[float, float, float]:
+        """Return the lower anchor, upper anchor and spread of observed scores."""
 
 
 def _label(values: NDArray[np.float64], low: float, high: float) -> NDArray[np.float64]:

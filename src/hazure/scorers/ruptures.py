@@ -8,8 +8,7 @@ from typing import TYPE_CHECKING, Any, Final
 import numpy as np
 
 from hazure._core.missing import fill_gaps
-from hazure.scorers.breakpoint import _BreakpointScorer
-from hazure.scorers.pelt import _resolve_penalty
+from hazure.scorers.breakpoint import _BreakpointScorer, _resolve_penalty
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
