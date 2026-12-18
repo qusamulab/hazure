@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from hazure._core import TimeSeries
 from hazure._core.missing import as_flags
-from hazure.events import Events
+from hazure.evaluation._common import dispatch, owning_event
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from numpy.typing import NDArray
+
+    from hazure._core import TimeSeries
+    from hazure.events import Events
 
 __all__ = [
     "f1_score",
@@ -21,12 +21,6 @@ __all__ = [
     "precision",
     "recall",
 ]
-
-
-_TRUE_COLUMN = "y_true"
-
-
-_PRED_COLUMN = "y_pred"
 
 
 def recall(y_true: Any, y_pred: Any, thresh: float = 0.5) -> float | dict[str, float]:
@@ -87,7 +81,12 @@ def recall(y_true: Any, y_pred: Any, thresh: float = 0.5) -> float | dict[str, f
     0.75
     """
     _check_thresh(thresh, "thresh")
-    return _dispatch(y_true, y_pred, _point_recall, _event_recall, thresh=thresh)
+    return dispatch(
+        y_true,
+        y_pred,
+        _point_recall,
+        lambda truth, guess: _coverage(truth, truth.intersect(guess), thresh),
+    )
 
 
 def precision(
@@ -146,7 +145,6 @@ def precision(
     >>> precision(truth, guess)
     1.0
     """
-    _check_thresh(thresh, "thresh")
     return recall(y_pred, y_true, thresh)
 
 
@@ -205,19 +203,17 @@ def f1_score(
     >>> round(f1_score(truth, guess), 4)
     0.8571
     """
-    # recall and precision will check these again, but by then both are named
-    # thresh; checking here is what puts the caller's own argument name in the
-    # error message.
     _check_thresh(recall_thresh, "recall_thresh")
     _check_thresh(precision_thresh, "precision_thresh")
-    recalled = recall(y_true, y_pred, recall_thresh)
-    precise = precision(y_true, y_pred, precision_thresh)
-    # Both calls see the same input shape, so either both are dicts over the
-    # same keys or neither is.
-    if isinstance(recalled, dict):
-        paired = cast("dict[str, float]", precise)
-        return {key: _harmonic(recalled[key], paired[key]) for key in recalled}
-    return _harmonic(recalled, cast("float", precise))
+
+    def event_f1(truth: Events, guess: Events) -> float:
+        overlap = truth.intersect(guess)
+        return _harmonic(
+            _coverage(truth, overlap, recall_thresh),
+            _coverage(guess, overlap, precision_thresh),
+        )
+
+    return dispatch(y_true, y_pred, _point_f1, event_f1)
 
 
 def iou(y_true: Any, y_pred: Any) -> float | dict[str, float]:
@@ -268,214 +264,7 @@ def iou(y_true: Any, y_pred: Any) -> float | dict[str, float]:
     >>> iou(truth, guess)
     0.75
     """
-    return _dispatch(y_true, y_pred, _point_iou, _event_iou)
-
-
-# ---------------------------------------------------------------------------
-# dispatch
-# ---------------------------------------------------------------------------
-
-_EVENT_LIKE = (Events, list, tuple)
-
-
-#: What one kernel returns. A metric yields a float, but :func:`detection_delays`
-#: yields one delay per event, and both travel through this same dispatch.
-_Result = TypeVar("_Result")
-
-
-def _dispatch(
-    y_true: Any,
-    y_pred: Any,
-    on_points: Callable[..., _Result],
-    on_events: Callable[..., _Result],
-    *,
-    align: Callable[[TimeSeries, TimeSeries], tuple[Any, ...]] | None = None,
-    guess_name: str = "y_pred",
-    **options: Any,
-) -> _Result | dict[str, _Result]:
-    """Route one pair of inputs to the point-based or event-based kernel.
-
-    Recursion happens here rather than inside each metric, which is what keeps
-    ``options`` intact all the way down to the leaves.
-
-    ``align`` decides what a pair of label series is reduced to before the
-    point-based kernel sees it, and defaults to :func:`_aligned`. ``guess_name``
-    only names the second argument in error messages, since not every caller
-    calls it ``y_pred``.
-    """
-    true_kind = _kind(y_true)
-    pred_kind = _kind(y_pred)
-    if true_kind != pred_kind:
-        msg = (
-            f"y_true is {true_kind} but {guess_name} is {pred_kind}. Both must "
-            f"be label series, both Events (or lists of intervals), or both "
-            f"dicts."
-        )
-        raise TypeError(msg)
-
-    if true_kind == "mapping":
-        return _dispatch_mapping(
-            y_true,
-            y_pred,
-            on_points,
-            on_events,
-            align=align,
-            guess_name=guess_name,
-            **options,
-        )
-
-    if true_kind == "events":
-        return on_events(Events.from_any(y_true), Events.from_any(y_pred), **options)
-
-    aligner = _aligned if align is None else align
-    truth = TimeSeries.from_any(y_true)
-    guess = TimeSeries.from_any(y_pred)
-    if truth.n_columns > 1 or guess.n_columns > 1:
-        _check_keys(set(truth.columns), set(guess.columns), "column", guess_name)
-        return {
-            name: on_points(*aligner(truth.select(name), guess.select(name)), **options)
-            for name in truth.columns
-        }
-    return on_points(*aligner(truth, guess), **options)
-
-
-def _dispatch_mapping(
-    y_true: Any,
-    y_pred: Any,
-    on_points: Callable[..., _Result],
-    on_events: Callable[..., _Result],
-    *,
-    align: Callable[[TimeSeries, TimeSeries], tuple[Any, ...]] | None = None,
-    guess_name: str = "y_pred",
-    **options: Any,
-) -> dict[str, _Result]:
-    """Score a dict of anomaly types by sending each key back through dispatch.
-
-    Parameters
-    ----------
-    y_true, y_pred, on_points, on_events, align, guess_name, options
-        As passed to :func:`_dispatch`, which has already established that both
-        arguments are dicts.
-
-    Returns
-    -------
-    dict
-        One score per key, in the order ``y_true`` gives them.
-
-    Raises
-    ------
-    TypeError
-        A key holds something that scores as more than one number, such as a
-        wide label frame. The result would need nesting to express, and a dict
-        of dicts is not something a metric returns.
-    ValueError
-        The two dicts describe different sets of keys.
-    """
-    _check_keys(set(y_true), set(y_pred), "key", guess_name)
-    scores: dict[str, _Result] = {}
-    for key in y_true:
-        score = _dispatch(
-            y_true[key],
-            y_pred[key],
-            on_points,
-            on_events,
-            align=align,
-            guess_name=guess_name,
-            **options,
-        )
-        if isinstance(score, dict):
-            msg = (
-                f"Key {key!r} must hold a single anomaly type, but it "
-                f"expanded into {sorted(score)}. Pass a one-column label "
-                f"series, an Events, or a list of intervals."
-            )
-            raise TypeError(msg)
-        scores[key] = score
-    return scores
-
-
-def _kind(value: Any) -> str:
-    """Classify an input as ``mapping``, ``events`` or ``labels``."""
-    if isinstance(value, dict):
-        return "mapping"
-    if isinstance(value, _EVENT_LIKE):
-        return "events"
-    return "labels"
-
-
-def _check_keys(
-    left: set[str], right: set[str], noun: str, guess_name: str = "y_pred"
-) -> None:
-    """Require both inputs to describe the same set of anomaly types."""
-    if left != right:
-        msg = (
-            f"y_true and {guess_name} must describe the same {noun}s, but "
-            f"{sorted(left ^ right)} appear in only one of them."
-        )
-        raise ValueError(msg)
-
-
-def _joined(
-    truth: TimeSeries, guess: TimeSeries
-) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-    """Return the two columns' raw values on one shared time axis.
-
-    The join is the check: an outer join on time only grows when the two axes
-    disagree, so a longer result means the caller was about to compare samples
-    that never lined up.
-
-    Values come back untouched rather than as booleans, because the second
-    column is not always a label — :mod:`hazure.evaluation.ranking` reads a
-    continuous score through here.
-    """
-    joined = truth.wrap(truth.values, [_TRUE_COLUMN]).join(
-        guess.wrap(guess.values, [_PRED_COLUMN])
-    )
-    if joined.n_rows != truth.n_rows or joined.n_rows != guess.n_rows:
-        msg = (
-            f"The two label series must share a time axis, but the union of "
-            f"their axes has {joined.n_rows} timestamps where the series have "
-            f"{truth.n_rows} and {guess.n_rows}. Reindex or resample them onto "
-            f"one axis first."
-        )
-        raise ValueError(msg)
-    return (
-        joined.column_values(_TRUE_COLUMN),
-        joined.column_values(_PRED_COLUMN),
-    )
-
-
-def _aligned(
-    truth: TimeSeries, guess: TimeSeries
-) -> tuple[NDArray[np.bool_], NDArray[np.bool_]]:
-    """Return the two label columns as booleans on one shared time axis."""
-    left, right = _joined(truth, guess)
-    return as_flags(left), as_flags(right)
-
-
-def _owning_event(truth: Events, overlap: Events) -> NDArray[np.intp]:
-    """Say which true event each piece of an intersection belongs to.
-
-    Parameters
-    ----------
-    truth
-        The true events, sorted and disjoint as every ``Events`` is.
-    overlap
-        ``truth.intersect(...)``, so every piece lies inside exactly one true
-        event.
-
-    Returns
-    -------
-    numpy.ndarray
-        Index into ``truth`` for each piece of ``overlap``, in the order the
-        pieces come in. A piece can only belong to the last event that starts at
-        or before it — the events do not overlap each other, so no earlier one is
-        still open — which is what searchsorted-right minus one finds.
-    """
-    owner: NDArray[np.intp] = (
-        np.searchsorted(truth.bounds[:, 0], overlap.bounds[:, 0], side="right") - 1
-    )
-    return owner
+    return dispatch(y_true, y_pred, _point_iou, _event_iou)
 
 
 def _check_thresh(thresh: Any, name: str) -> None:
@@ -504,23 +293,34 @@ def _harmonic(left: float, right: float) -> float:
 # ---------------------------------------------------------------------------
 
 
-def _point_recall(
-    truth: NDArray[np.bool_], guess: NDArray[np.bool_], *, thresh: float = 0.5
-) -> float:
-    """Divide detected true points by true points.
+def _flags(
+    truth: TimeSeries, guess: TimeSeries
+) -> tuple[NDArray[np.bool_], NDArray[np.bool_]]:
+    """Read two aligned label columns as masks."""
+    return as_flags(truth.values[:, 0]), as_flags(guess.values[:, 0])
 
-    ``thresh`` is accepted so that the point-based and event-based kernels
-    share one signature, and ignored because a point has no duration to
-    cover partially.
-    """
+
+def _point_recall(actual: TimeSeries, predicted: TimeSeries) -> float:
+    """Divide detected true points by true points."""
+    truth, guess = _flags(actual, predicted)
     positives = int(np.count_nonzero(truth))
     if positives == 0:
         return float("nan")
     return int(np.count_nonzero(truth & guess)) / positives
 
 
-def _point_iou(truth: NDArray[np.bool_], guess: NDArray[np.bool_]) -> float:
+def _point_f1(actual: TimeSeries, predicted: TimeSeries) -> float:
+    """Compute both ratios from the same pair of masks."""
+    truth, guess = _flags(actual, predicted)
+    hits = int(np.count_nonzero(truth & guess))
+    if not hits:
+        return float("nan")
+    return _harmonic(hits / int(truth.sum()), hits / int(guess.sum()))
+
+
+def _point_iou(actual: TimeSeries, predicted: TimeSeries) -> float:
     """Points flagged by both over points flagged by either."""
+    truth, guess = _flags(actual, predicted)
     union = int(np.count_nonzero(truth | guess))
     if union == 0:
         return float("nan")
@@ -532,7 +332,7 @@ def _point_iou(truth: NDArray[np.bool_], guess: NDArray[np.bool_]) -> float:
 # ---------------------------------------------------------------------------
 
 
-def _event_recall(truth: Events, guess: Events, *, thresh: float = 0.5) -> float:
+def _coverage(truth: Events, overlap: Events, thresh: float) -> float:
     """Fraction of true events covered by at least ``thresh`` of their duration.
 
     One rule covers every event, instantaneous ones included: an instant lasts
@@ -543,18 +343,13 @@ def _event_recall(truth: Events, guess: Events, *, thresh: float = 0.5) -> float
     if total == 0:
         return float("nan")
 
-    covered: NDArray[np.float64] = np.zeros(total, dtype=np.float64)
-    overlap = truth.intersect(guess)
-    if overlap.n_events:
-        owner = _owning_event(truth, overlap)
-        covered = np.asarray(
-            np.bincount(
-                owner,
-                weights=overlap.durations.astype(np.float64),
-                minlength=total,
-            ),
-            dtype=np.float64,
-        )
+    if not overlap.n_events:
+        return 0.0
+    covered = np.bincount(
+        owning_event(truth, overlap),
+        weights=overlap.durations.astype(np.float64),
+        minlength=total,
+    )
 
     # thresh is strictly positive and every duration is at least 1 ns, so an
     # uncovered event can never clear the bar.

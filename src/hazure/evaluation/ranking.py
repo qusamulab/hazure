@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from hazure._core.missing import as_flags
-from hazure.evaluation.metrics import _dispatch, _joined
+from hazure.evaluation._common import dispatch
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -110,14 +110,7 @@ def average_precision(y_true: Any, scores: Any) -> float | dict[str, float]:
     >>> average_precision(truth, pd.Series([0.9, 0.8, 0.2, 0.1], index=index))
     0.41666666666666663
     """
-    return _dispatch(
-        y_true,
-        scores,
-        _average_precision,
-        _no_events,
-        align=_scored,
-        guess_name="scores",
-    )
+    return dispatch(y_true, scores, _average_precision, _no_events, guess_name="scores")
 
 
 def roc_auc(y_true: Any, scores: Any) -> float | dict[str, float]:
@@ -200,27 +193,7 @@ def roc_auc(y_true: Any, scores: Any) -> float | dict[str, float]:
     >>> roc_auc(truth, pd.Series([0.5, 0.1, 0.5, 0.9], index=index))
     0.875
     """
-    return _dispatch(
-        y_true, scores, _roc_auc, _no_events, align=_scored, guess_name="scores"
-    )
-
-
-# ---------------------------------------------------------------------------
-# kernels
-# ---------------------------------------------------------------------------
-
-
-def _scored(
-    truth: TimeSeries, scores: TimeSeries
-) -> tuple[NDArray[np.bool_], NDArray[np.float64]]:
-    """Read a label column and a score column off one shared time axis.
-
-    Only the truth becomes boolean. The score is the whole point of these two
-    metrics and passes through untouched, ``NaN`` included, since dropping the
-    unrankable rows is the kernel's job.
-    """
-    labels, values = _joined(truth, scores)
-    return as_flags(labels), values
+    return dispatch(y_true, scores, _roc_auc, _no_events, guess_name="scores")
 
 
 def _no_events(truth: Events, scores: Events) -> float:
@@ -234,7 +207,7 @@ def _no_events(truth: Events, scores: Events) -> float:
 
 
 def _rankable(
-    truth: NDArray[np.bool_], scores: NDArray[np.float64]
+    labels: TimeSeries, predictions: TimeSeries
 ) -> tuple[NDArray[np.bool_], NDArray[np.float64]] | None:
     """Drop unscored rows, or return ``None`` if nothing can be ranked.
 
@@ -242,6 +215,8 @@ def _rankable(
     because a rolling window had not filled yet, and placing it at the bottom
     would credit the scorer for a judgement it did not make.
     """
+    truth = as_flags(labels.values[:, 0])
+    scores = predictions.values[:, 0]
     keep = ~np.isnan(scores)
     truth, scores = truth[keep], scores[keep]
     positives = int(np.count_nonzero(truth))
@@ -252,9 +227,9 @@ def _rankable(
     return truth, scores
 
 
-def _average_precision(truth: NDArray[np.bool_], scores: NDArray[np.float64]) -> float:
+def _average_precision(labels: TimeSeries, predictions: TimeSeries) -> float:
     """Recall-weighted mean precision over the distinct score thresholds."""
-    rankable = _rankable(truth, scores)
+    rankable = _rankable(labels, predictions)
     if rankable is None:
         return float("nan")
     truth, scores = rankable
@@ -273,9 +248,9 @@ def _average_precision(truth: NDArray[np.bool_], scores: NDArray[np.float64]) ->
     return float(np.sum(np.diff(recalled, prepend=0.0) * precision))
 
 
-def _roc_auc(truth: NDArray[np.bool_], scores: NDArray[np.float64]) -> float:
+def _roc_auc(labels: TimeSeries, predictions: TimeSeries) -> float:
     """Mann-Whitney statistic over midranks, which is the tie-aware ROC area."""
-    rankable = _rankable(truth, scores)
+    rankable = _rankable(labels, predictions)
     if rankable is None:
         return float("nan")
     truth, scores = rankable

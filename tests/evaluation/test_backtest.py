@@ -109,6 +109,21 @@ def test_truth_mapping_uses_each_columns_own_incidents() -> None:
     assert all(row["f1"] == 1 for row in result.to_records())
 
 
+@pytest.mark.parametrize("events", [True, False])
+def test_per_column_alert_counts_and_metrics_reuse_the_same_labels(
+    events: bool,
+) -> None:
+    data = TimeSeries.from_arrays(
+        np.arange(12),
+        np.column_stack([[0] * 6 + [9, 9, 0, 9, 0, 0], [0] * 6 + [0, 9, 9, 0, 0, 0]]),
+        ["a", "b"],
+    )
+    truth = data.wrap(data.values > 5).select(["b", "a"])
+    result = backtest(detectors.limits(high=5), data, truth, n_splits=1, events=events)
+    assert result.folds[0].metrics["n_alerts"] == {"a": 2, "b": 1}
+    assert result.folds[0].metrics["f1"] == {"a": 1, "b": 1}
+
+
 def test_notification_policy_does_not_change_detection_metrics() -> None:
     data = series([0] * 6 + [9, 9, 0, 9, 0, 9])
     truth = series([0] * 6 + [1, 1, 0, 1, 0, 1])

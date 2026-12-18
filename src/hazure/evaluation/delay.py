@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
-from hazure.evaluation.metrics import _dispatch, _joined, _owning_event
+from hazure.evaluation._common import dispatch, owning_event
 from hazure.events import Events, to_events
 
 if TYPE_CHECKING:
@@ -103,7 +103,7 @@ def detection_delays(
     >>> detection_delays([(0, 100), (200, 300)], [(50, 60)])
     array([50., nan])
     """
-    return _dispatch(y_true, y_pred, _event_delays, _event_delays, align=_as_events)
+    return dispatch(y_true, y_pred, _label_delays, _event_delays)
 
 
 def detection_delay(
@@ -183,37 +183,16 @@ def detection_delay(
             f"Use detection_delays for the individual delays."
         )
         raise ValueError(msg)
-    return _dispatch(
-        y_true,
-        y_pred,
-        _event_delay,
-        _event_delay,
-        align=_as_events,
-        statistic=statistic,
-    )
+    delays = detection_delays(y_true, y_pred)
+    if isinstance(delays, dict):
+        return {name: _reduce(values, statistic) for name, values in delays.items()}
+    return _reduce(delays, statistic)
 
 
-# ---------------------------------------------------------------------------
-# kernels
-# ---------------------------------------------------------------------------
-
-
-def _as_events(truth: TimeSeries, guess: TimeSeries) -> tuple[Events, Events]:
-    """Read a pair of label series as two event sets on one time axis.
-
-    A delay is a distance between instants, so unlike the counting metrics these
-    two functions have no separate point-based kernel: label input is converted
-    and scored as intervals. The shared-axis check still applies, and matters
-    more here than elsewhere — period semantics stretch a flag to the sampling
-    interval, so two series on different axes would be measured with different
-    rulers.
-    """
-    _joined(truth, guess)
-    # Each side is one column by the time it reaches here, so to_events returns
-    # a bare Events rather than a dict of them.
-    return (
-        cast("Events", to_events(truth)),
-        cast("Events", to_events(guess)),
+def _label_delays(truth: TimeSeries, guess: TimeSeries) -> NDArray[np.float64]:
+    """Convert each aligned label column to intervals before measuring delay."""
+    return _event_delays(
+        cast("Events", to_events(truth)), cast("Events", to_events(guess))
     )
 
 
@@ -226,7 +205,7 @@ def _event_delays(truth: Events, guess: Events) -> NDArray[np.float64]:
 
     # The pieces come sorted by start, so the first piece an event owns is its
     # earliest overlap, and np.unique reports the first index of each owner.
-    owner = _owning_event(truth, overlap)
+    owner = owning_event(truth, overlap)
     detected, first = np.unique(owner, return_index=True)
     # The intersection is clipped to the true event, so its start is never
     # before the event's: a prediction that opened earlier lands on 0 here
@@ -235,9 +214,8 @@ def _event_delays(truth: Events, guess: Events) -> NDArray[np.float64]:
     return delays
 
 
-def _event_delay(truth: Events, guess: Events, *, statistic: str = "mean") -> float:
+def _reduce(delays: NDArray[np.float64], statistic: str) -> float:
     """Reduce :func:`_event_delays` over the events that were detected."""
-    delays = _event_delays(truth, guess)
     seen = delays[~np.isnan(delays)]
     if seen.size == 0:
         return float("nan")
