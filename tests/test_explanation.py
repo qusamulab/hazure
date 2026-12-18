@@ -103,6 +103,31 @@ def test_pipeline_records_the_series_fed_to_each_successive_step() -> None:
     assert result.steps["lag"].output.n_columns == 2
 
 
+def test_nested_steps_preserve_widened_column_names_and_score_values() -> None:
+    data = TimeSeries.from_arrays(
+        np.arange(4), [[1, 9], [2, 3], [8, 0], [1, 2]], ["a", "b"]
+    )
+    scorer = AsScorer(Retrospect(n_steps=2))
+    detector = Detector(scorer, FixedThreshold(high=5))
+    model = Graph([Node("branch", Pipeline([("detector", detector)]))]).fit(data)
+    detail = explain(model, data.select(["b", "a"]))
+    expected = model.run(data)
+    assert (
+        detail.output.columns
+        == expected.columns
+        == (
+            "a_t-0",
+            "a_t-1",
+            "b_t-0",
+            "b_t-1",
+        )
+    )
+    np.testing.assert_array_equal(detail.output.values, expected.values)
+    scores = detail.steps["branch"].steps["detector"].scores
+    assert scores is not None and scores.columns == expected.columns
+    np.testing.assert_array_equal(scores.values[1], [2, 1, 3, 9])
+
+
 def test_pca_contributions_sum_to_the_score_of_the_same_fitted_model() -> None:
     base = np.arange(8.0)
     train = TimeSeries.from_arrays(

@@ -485,6 +485,11 @@ def test_parse_duration_accepts_timedelta_objects() -> None:
     assert parse_duration(np.timedelta64(2, "h")) == 7_200_000_000_000
 
 
+def test_integer_nanosecond_durations_keep_all_digits() -> None:
+    span = 2**53 + 1
+    assert parse_duration(f"{span}ns") == span
+
+
 def test_minutes_and_months_are_distinguished_by_case() -> None:
     """A lowercase 'm' is minutes; an uppercase 'M' would be a calendar month."""
     assert parse_duration("5m") == 300_000_000_000

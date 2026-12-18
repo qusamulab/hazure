@@ -76,6 +76,8 @@ def test_all_has_no_duplicates() -> None:
         ("hazure.compose", "Graph"),
         ("hazure.compose", "Node"),
         ("hazure.calibration", "Calibration"),
+        ("hazure.streaming", "Stream"),
+        ("hazure.thresholds.pot", "PotThreshold"),
     ],
 )
 def test_public_class_paths_stay_compatible_with_saved_objects(

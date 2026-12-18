@@ -8,16 +8,16 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from hazure._core import Component, Detector, TimeSeries
-from hazure._core.detector import _FRAME_LABEL
-from hazure._core.fanout import join_all, resolve_input
+from hazure._core.fanout import column_inputs, join_columns, resolve_input
+from hazure._core.time import _timestamp_to_ns
 from hazure.compose import Graph, Pipeline
-from hazure.events.interval import _timestamp_to_ns
 from hazure.scorers import AsScorer
 from hazure.transformers import PcaColumnError, PcaReconstructionError
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from hazure._core.component import OutputKind
-    from hazure.compose import Node
 
 __all__ = ["Explanation", "explain"]
 
@@ -122,60 +122,9 @@ def _trace(model: Component, ts: TimeSeries) -> Explanation:
         raise RuntimeError(f"{type(model).__name__} must be fitted before explanation.")
     model, ts = resolve_input(model, ts)
     if not model.is_multivariate and not ts.is_univariate:
-        parts = {
-            name: _trace(
-                model._column_models[name] if model._column_models else model,
-                ts.select(name),
-            )
-            for name in ts.columns
-        }
-        return Explanation(
-            _joined(parts, "output"),
-            model.output_kind,
-            _optional_join(parts, "scores"),
-            _optional_join(parts, "contributions"),
-            parts,
-        )
-    if isinstance(model, Graph):
-        nodes: dict[str, Explanation] = {}
-
-        def visit(node: Node, incoming: TimeSeries) -> TimeSeries:
-            nodes[node.name] = _trace(node.model, incoming)
-            return nodes[node.name].output
-
-        produced = model._execute(ts, visit)
-        output = produced[model._resolve().terminal]
-        return Explanation(
-            output,
-            model.output_kind,
-            scores=output if model.output_kind == "score" else None,
-            steps=nodes,
-        )
-    if isinstance(model, Pipeline):
-        steps: dict[str, Explanation] = {}
-        current = ts
-        for name, component in model.steps:
-            steps[name] = _trace(component, current)
-            current = steps[name].output
-        return Explanation(
-            current,
-            model.output_kind,
-            scores=current if model.output_kind == "score" else None,
-            steps=steps,
-        )
-    if isinstance(model, Detector):
-        steps = {}
-        scores = ts
-        contributions = None
-        if model.scorer is not None:
-            steps["score"] = _trace(model.scorer, ts)
-            scores = steps["score"].output
-            contributions = steps["score"].contributions
-        steps["threshold"] = _trace(model.threshold, scores)
-        output = steps["threshold"].output
-        if model.is_multivariate and output.is_univariate:
-            output = output.wrap(output.values, [_FRAME_LABEL])
-        return Explanation(output, "labels", scores, contributions, steps)
+        return _trace_columns(model, ts)
+    if isinstance(model, Graph | Pipeline | Detector):
+        return _trace_steps(model, ts)
     if isinstance(model, AsScorer) and not (model.is_trainable and not model.trained_):
         child = _trace(model.transformer, ts)
         return Explanation(
@@ -197,25 +146,54 @@ def _trace(model: Component, ts: TimeSeries) -> Explanation:
     )
 
 
-def _joined(parts: dict[str, Explanation], attribute: str) -> TimeSeries:
-    """Use component fan-out naming for every column's inspected result."""
-    pieces: list[TimeSeries] = []
-    for name, part in parts.items():
-        series = getattr(part, attribute)
-        if not isinstance(series, TimeSeries):
-            raise TypeError(f"No {attribute} available for {name!r}.")
-        if series.columns != (name,):
-            series = series.wrap(series.values, [f"{name}_{c}" for c in series.columns])
-        pieces.append(series)
-    return join_all(pieces)
+def _trace_steps(model: Graph | Pipeline | Detector, ts: TimeSeries) -> Explanation:
+    """Record children while the model itself chooses their inputs and order."""
+    steps: dict[str, Explanation] = {}
+
+    def visit(name: str, component: Component, incoming: TimeSeries) -> TimeSeries:
+        steps[name] = _trace(component, incoming)
+        return steps[name].output
+
+    output = model._execute(ts, visit)
+    if isinstance(model, Detector):
+        score = steps.get("score")
+        return Explanation(
+            output,
+            "labels",
+            scores=ts if score is None else score.output,
+            contributions=None if score is None else score.contributions,
+            steps=steps,
+        )
+    return Explanation(
+        output,
+        model.output_kind,
+        scores=output if model.output_kind == "score" else None,
+        steps=steps,
+    )
 
 
-def _optional_join(parts: dict[str, Explanation], attribute: str) -> TimeSeries | None:
-    """Only expose combined diagnostics when every column supplies them."""
-    return (
-        _joined(parts, attribute)
-        if all(getattr(part, attribute) is not None for part in parts.values())
-        else None
+def _trace_columns(model: Component, ts: TimeSeries) -> Explanation:
+    """Use the same per-column models and output names as Component.run."""
+    parts = {
+        name: _trace(child, column) for name, child, column in column_inputs(model, ts)
+    }
+
+    def optional(get: Callable[[Explanation], TimeSeries | None]) -> TimeSeries | None:
+        """Combine diagnostics only if every column supplies them."""
+        pieces = []
+        for name, part in parts.items():
+            series = get(part)
+            if series is None:
+                return None
+            pieces.append((name, series))
+        return join_columns(pieces)
+
+    return Explanation(
+        join_columns((name, part.output) for name, part in parts.items()),
+        model.output_kind,
+        scores=optional(lambda part: part.scores),
+        contributions=optional(lambda part: part.contributions),
+        steps=parts,
     )
 
 

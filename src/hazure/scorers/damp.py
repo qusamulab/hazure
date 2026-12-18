@@ -2,21 +2,14 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from hazure._core import Scorer
-from hazure.scorers.matrix_profile import (
-    _broadcast,
-    _check_window,
-    _matrix_profile,
-)
+from hazure.scorers._profile import _ProfileScorer
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
-
-    from hazure._core import TimeSeries
 
 
 __all__ = [
@@ -28,7 +21,7 @@ __all__ = [
 _WARMUP_WINDOWS = 2
 
 
-class DampScorer(Scorer):
+class DampScorer(_ProfileScorer):
     """Score each subsequence against its nearest neighbour in the *past* only.
 
     The same idea as :class:`MatrixProfileScorer` with one restriction: a
@@ -85,17 +78,9 @@ class DampScorer(Scorer):
     DampScorer(window=24)
     """
 
-    trainable: ClassVar[bool] = False
-
-    def __init__(self, window: int, normalize: bool = True) -> None:
-        _check_window(window)
-        self.window = window
-        self.normalize = normalize
-
-    def _compute(self, ts: TimeSeries) -> TimeSeries:
-        _check_window(self.window)
-        column = ts.values[:, 0]
-        profile = _matrix_profile(column, self.window, normalize=self.normalize)
+    def _distances(
+        self, column: NDArray[np.float64], profile: NDArray[Any]
+    ) -> NDArray[np.float64]:
         # Column 2 of a stumpy profile is the index of the nearest neighbour to
         # the left, or -1 where there is none.
         left = np.asarray(profile[:, 2], dtype=np.int64)
@@ -103,7 +88,7 @@ class DampScorer(Scorer):
         # The opening of the series has too little past to be judged against; see
         # the class's Notes.
         distances[: _WARMUP_WINDOWS * self.window] = np.nan
-        return ts.wrap(_broadcast(distances, ts.n_rows, self.window))
+        return distances
 
 
 def _pairwise(

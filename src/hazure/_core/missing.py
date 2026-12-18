@@ -98,7 +98,6 @@ def as_flags(values: NDArray[np.float64]) -> NDArray[np.bool_]:
         not a label at all, and counts as not anomalous rather than being
         rounded into a claim nobody made.
     """
-    flags: NDArray[np.bool_] = np.asarray(
-        np.clip(np.nan_to_num(values, nan=0.0), 0.0, 1.0) == 1.0
-    )
-    return flags
+    # Clipping to [0, 1] and comparing to 1 is equivalent to this single
+    # comparison. NaN, negative infinity and fractional scores all give False.
+    return np.greater_equal(values, 1.0)

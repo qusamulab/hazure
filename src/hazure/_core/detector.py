@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
-from hazure._core.component import Component, OutputKind
+from hazure._core.component import Component, OutputKind, run_step
 
 if TYPE_CHECKING:
+    from hazure._core.component import Step
     from hazure._core.series import TimeSeries
 
 __all__ = ["Detector"]
@@ -107,8 +108,12 @@ class Detector(Component):
         self.threshold.fit(scores)
 
     def _compute(self, ts: TimeSeries) -> TimeSeries:
-        scores = ts if self.scorer is None else self.scorer.run(ts)
-        labels = self.threshold.run(scores)
+        return self._execute(ts, run_step)
+
+    def _execute(self, ts: TimeSeries, step: Step) -> TimeSeries:
+        """Apply scoring, thresholding and frame naming for runs and explanations."""
+        scores = ts if self.scorer is None else step("score", self.scorer, ts)
+        labels = step("threshold", self.threshold, scores)
         if self.is_multivariate and labels.is_univariate:
             return labels.wrap(labels.values, [_FRAME_LABEL])
         return labels

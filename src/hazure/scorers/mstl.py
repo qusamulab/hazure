@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from hazure._core import Scorer
-from hazure.scorers.stl import _IRREGULAR, _residual_score
+from hazure.scorers._decomposition import regular_frequency, residual_score
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -98,16 +98,14 @@ class MstlResidualScorer(Scorer):
 
     def _compute(self, ts: TimeSeries) -> TimeSeries:
         _check_periods(self.periods)
-        if ts.freq is None:
-            msg = _IRREGULAR.format(name="MstlResidualScorer")
-            raise ValueError(msg)
+        regular_frequency(ts, "MstlResidualScorer")
         options: dict[str, Any] = {
             "periods": self.periods,
             "stl_kwargs": {"robust": self.robust},
         }
         if self.windows is not None:
             options["windows"] = self.windows
-        return _residual_score(ts, "MSTL", options)
+        return residual_score(ts, "MSTL", options)
 
 
 def _check_periods(periods: int | Sequence[int]) -> None:

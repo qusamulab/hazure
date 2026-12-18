@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from hazure._core.component import Component
+from hazure._core.component import Component, run_step
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from hazure._core.component import OutputKind
+    from hazure._core.component import OutputKind, Step
+    from hazure._core.series import TimeSeries
 
 
 # Reserved node name for the data supplied to the graph.
@@ -72,6 +73,16 @@ class _Composite(Component):
     def _parts(self) -> dict[str, Component]:
         """Name the parts, so ``set_params(part__param=...)`` reaches them."""
         raise NotImplementedError
+
+    def _execute(self, ts: TimeSeries, step: Step) -> TimeSeries:
+        """Visit the named steps in dependency order and return the final output."""
+        raise NotImplementedError
+
+    def _learn(self, ts: TimeSeries) -> None:
+        self._execute(ts, _fit_and_run)
+
+    def _compute(self, ts: TimeSeries) -> TimeSeries:
+        return self._execute(ts, run_step)
 
     def _verbs(self) -> tuple[str, ...]:
         """Return the accepted verbs, most descriptive first."""
@@ -147,6 +158,11 @@ class _Composite(Component):
         """
         self._require("detect")
         return self._fit_emit(data)
+
+
+def _fit_and_run(name: str, component: Component, ts: TimeSeries) -> TimeSeries:
+    """Fit a child on its resolved input before passing on its output."""
+    return component.fit(ts).run(ts)
 
 
 def _check_unique_names(names: Sequence[str], kind: str) -> None:

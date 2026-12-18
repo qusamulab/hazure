@@ -168,14 +168,7 @@ class TimeSeries:
             msg = f"values must be 1-D or 2-D, got {matrix.ndim}-D."
             raise ValueError(msg)
 
-        if columns is None:
-            names = (
-                ("value",)
-                if matrix.shape[1] == 1
-                else tuple(f"value_{i}" for i in range(matrix.shape[1]))
-            )
-        else:
-            names = tuple(columns)
+        names = _default_columns(matrix.shape[1]) if columns is None else tuple(columns)
 
         return cls._assemble(
             time_ns,
@@ -275,10 +268,8 @@ class TimeSeries:
             names = tuple(columns)
         elif matrix.shape[1] == self.n_columns:
             names = self.columns
-        elif matrix.shape[1] == 1:
-            names = ("value",)
         else:
-            names = tuple(f"value_{i}" for i in range(matrix.shape[1]))
+            names = _default_columns(matrix.shape[1])
 
         if len(names) != matrix.shape[1]:
             msg = f"Got {len(names)} column names for {matrix.shape[1]} columns."
@@ -377,7 +368,7 @@ class TimeSeries:
         # is often a step on the way back down to one column, as when an
         # aggregator combines several label series, and the caller who passed a
         # series should get a series back.
-        if all(_same_axis(part.time, self.time) for part in others):
+        if all(np.array_equal(part.time, self.time) for part in others):
             # Every axis is identical, so the columns line up positionally.
             return TimeSeries(
                 time=self.time,
@@ -478,21 +469,21 @@ class TimeSeries:
         return self.values[:, self.columns.index(name)]
 
 
+def _default_columns(width: int) -> tuple[str, ...]:
+    """Name unnamed inputs and outputs consistently across backends."""
+    return ("value",) if width == 1 else tuple(f"value_{i}" for i in range(width))
+
+
 def _concatenated_names(parts: Sequence[TimeSeries]) -> list[str]:
     """Return every part's columns in order, refusing a name used twice."""
-    names: list[str] = []
+    names: dict[str, None] = {}
     for part in parts:
         for name in part.columns:
             if name in names:
                 msg = f"Cannot join: column {name!r} appears in more than one series."
                 raise ValueError(msg)
-            names.append(name)
-    return names
-
-
-def _same_axis(left: NDArray[np.int64], right: NDArray[np.int64]) -> bool:
-    """Report whether two time axes hold the same instants in the same order."""
-    return left.shape == right.shape and bool(np.array_equal(left, right))
+            names[name] = None
+    return list(names)
 
 
 def _check_shape(

@@ -11,12 +11,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Iterator
 
     from hazure._core.component import Component
     from hazure._core.series import TimeSeries
 
-__all__ = ["fit_columns", "join_all", "resolve_input", "run_columns"]
+__all__ = ["column_inputs", "fit_columns", "join_all", "join_columns", "resolve_input"]
 
 
 def fit_columns(template: Component, ts: TimeSeries) -> dict[str, Component]:
@@ -40,34 +40,21 @@ def fit_columns(template: Component, ts: TimeSeries) -> dict[str, Component]:
     return models
 
 
-def run_columns(
-    template: Component, models: dict[str, Component] | None, ts: TimeSeries
-) -> TimeSeries:
-    """Apply each column's copy to that column, and join the results.
-
-    Parameters
-    ----------
-    template
-        Used for every column when ``models`` is None — an untrainable component
-        has nothing column-specific to hold.
-    models
-        What :func:`fit_columns` returned, or None.
-    ts
-        Input with one or more columns.
-
-    Returns
-    -------
-    TimeSeries
-        One output column per input column, or several where the component
-        widens a column; those are qualified as ``column_output``.
-    """
-    parts = []
+def column_inputs(
+    template: Component, ts: TimeSeries
+) -> Iterator[tuple[str, Component, TimeSeries]]:
+    """Pair each input column with its fitted copy or the stateless template."""
+    models = template._column_models
     for name in ts.columns:
         model = template if models is None else models[name]
-        result = model._compute(ts.select(name))
+        yield name, model, ts.select(name)
+
+
+def join_columns(results: Iterable[tuple[str, TimeSeries]]) -> TimeSeries:
+    """Join column outputs, qualifying names when a component widens a column."""
+    parts = []
+    for name, result in results:
         if result.columns != (name,):
-            # A component that widens one column into several (lagging, say)
-            # would otherwise collide across columns, so qualify the names.
             result = result.wrap(
                 result.values, [f"{name}_{column}" for column in result.columns]
             )
@@ -131,9 +118,8 @@ def resolve_input(component: Component, ts: TimeSeries) -> tuple[Component, Time
 
 def join_all(parts: Iterable[TimeSeries]) -> TimeSeries:
     """Join series into one, aligning on the time axis."""
-    materialised = list(parts)
-    if not materialised:  # pragma: no cover - callers always pass at least one
-        msg = "Nothing to combine."
-        raise ValueError(msg)
-    first, *rest = materialised
-    return first.join(*rest)
+    iterator = iter(parts)
+    first = next(iterator, None)
+    if first is None:  # pragma: no cover - callers always pass at least one
+        raise ValueError("Nothing to combine.")
+    return first.join(*iterator)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 import narwhals.stable.v2 as nw
@@ -13,7 +12,7 @@ import numpy as np
 # dialect TimeSeries speaks, and a second copy of the datetime64 corner cases
 # would be free to drift away from it.
 from hazure._core.series import NO_BACKEND, Origin
-from hazure._core.time import _as_epoch_ns, _from_epoch_ns
+from hazure._core.time import _as_epoch_ns, _from_epoch_ns, _timestamp_to_ns
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -537,31 +536,6 @@ def _as_pair(item: Any) -> tuple[int, int]:
         return _timestamp_to_ns(item[0]), _timestamp_to_ns(item[1])
     stamp = _timestamp_to_ns(item)
     return stamp, stamp
-
-
-def _timestamp_to_ns(value: Any) -> int:
-    """Convert one timestamp-ish object to UTC nanoseconds."""
-    if isinstance(value, np.datetime64):
-        return int(value.astype("datetime64[ns]").astype(np.int64))
-    if isinstance(value, int | np.integer):
-        return int(value)
-    # A pandas Timestamp is a datetime subclass, so ask it for the UTC instant
-    # before the datetime branch below truncates its sub-microsecond digits.
-    to_datetime64 = getattr(value, "to_datetime64", None)
-    if callable(to_datetime64):
-        return _timestamp_to_ns(to_datetime64())
-    if isinstance(value, datetime):
-        if value.tzinfo is not None:
-            value = value.astimezone(UTC).replace(tzinfo=None)
-        return _timestamp_to_ns(np.datetime64(value))
-    if isinstance(value, date | str):
-        return _timestamp_to_ns(np.datetime64(value))
-    msg = (
-        f"Cannot read {value!r} as a timestamp. Pass a datetime, a "
-        f"numpy.datetime64, a pandas Timestamp, an ISO 8601 string, or an int "
-        f"of UTC nanoseconds."
-    )
-    raise TypeError(msg)
 
 
 def _format_interval(start: int, end: int) -> str:

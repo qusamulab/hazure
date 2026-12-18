@@ -7,8 +7,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from hazure._core import Threshold
-from hazure.thresholds.fence import _label, _require_a_bound, _valid
+from hazure.thresholds.fence import _FittedFence, _require_a_bound, _valid
 
 if TYPE_CHECKING:
     from hazure._core import TimeSeries
@@ -19,7 +18,7 @@ __all__ = [
 ]
 
 
-class QuantileThreshold(Threshold):
+class QuantileThreshold(_FittedFence):
     """Flag scores beyond quantiles of the training scores.
 
     The quantiles are turned into absolute cut-offs at :meth:`fit` time, so the
@@ -58,9 +57,6 @@ class QuantileThreshold(Threshold):
     array([0., 0., 0., 0., 1.])
     """
 
-    low_: float
-    high_: float
-
     def __init__(self, low: float | None = None, high: float | None = None) -> None:
         _require_a_bound(low, high, "QuantileThreshold")
         for name, value in (("low", low), ("high", high)):
@@ -85,6 +81,3 @@ class QuantileThreshold(Threshold):
         self.high_ = (
             math.inf if self.high is None else float(np.quantile(observed, self.high))
         )
-
-    def _compute(self, ts: TimeSeries) -> TimeSeries:
-        return ts.wrap(_label(ts.values[:, 0], self.low_, self.high_))

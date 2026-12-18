@@ -234,15 +234,14 @@ def _prepare_truth(value: Any, data: TimeSeries) -> _Truth:
     if isinstance(value, Mapping):
         if not value or any(not isinstance(name, str) for name in value):
             raise ValueError("Truth mappings must name output columns.")
-        prepared: dict[str, TimeSeries | Events] = {}
-        for name, item in value.items():
-            if isinstance(item, Mapping):
-                raise TypeError("Truth mappings cannot be nested.")
-            resolved = _prepare_truth(item, data)
-            if isinstance(resolved, dict):
-                raise TypeError("Truth mappings cannot be nested.")
-            prepared[name] = resolved
-        return prepared
+        return {name: _truth_series(item, data) for name, item in value.items()}
+    return _truth_series(value, data)
+
+
+def _truth_series(value: Any, data: TimeSeries) -> TimeSeries | Events:
+    """Read one truth input and check label timestamps against the data."""
+    if isinstance(value, Mapping):
+        raise TypeError("Truth mappings cannot be nested.")
     if isinstance(value, Events | list | tuple):
         return Events.from_any(value)
     truth = TimeSeries.from_any(value)
@@ -265,11 +264,11 @@ def _fold_truth(truth: _Truth, prediction: TimeSeries) -> TimeSeries:
         values = TimeSeries.from_any(to_labels(truth, prediction)).values
     else:
         positions = np.searchsorted(truth.time, prediction.time)
-        values = truth.values[positions]
         if truth.n_columns > 1:
             if set(truth.columns) != set(prediction.columns):
                 raise ValueError("Truth and prediction columns must match.")
-            values = truth.select(prediction.columns).values[positions]
+            truth = truth.select(prediction.columns)
+        values = truth.values[positions]
     if values.shape[1] == 1 and prediction.n_columns > 1:
         values = np.repeat(values, prediction.n_columns, axis=1)
     return prediction.wrap(values)
@@ -279,12 +278,13 @@ def _metrics(
     truth: _Truth | None, prediction: TimeSeries, events: bool
 ) -> dict[str, _Metric]:
     """Score raw labels and count their distinct anomalous intervals."""
-    result: dict[str, _Metric] = {"n_alerts": _by_column(prediction, _count_alerts)}
+    predicted_events = to_events(prediction)
+    result: dict[str, _Metric] = {"n_alerts": _count_alerts(predicted_events)}
     if truth is None:
         return result
     actual = _fold_truth(truth, prediction)
     left, right = (
-        (to_events(actual), to_events(prediction)) if events else (actual, prediction)
+        (to_events(actual), predicted_events) if events else (actual, prediction)
     )
     for name, measure in (
         ("precision", precision),
@@ -303,9 +303,8 @@ def _by_column(series: TimeSeries, measure: Callable[[TimeSeries], float]) -> _M
     return next(iter(values.values())) if series.n_columns == 1 else values
 
 
-def _count_alerts(column: TimeSeries) -> float:
-    """Count intervals from exactly one output column."""
-    events = to_events(column)
-    if not isinstance(events, Events):
-        raise TypeError("Alert counts need one label column at a time.")
-    return float(events.n_events)
+def _count_alerts(events: Events | dict[str, Events]) -> _Metric:
+    """Count each column's predicted intervals, reusing them for event metrics."""
+    if isinstance(events, Events):
+        return float(events.n_events)
+    return {name: float(column.n_events) for name, column in events.items()}

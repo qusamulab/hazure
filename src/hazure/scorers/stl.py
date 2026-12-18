@@ -4,10 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
-import numpy as np
-
 from hazure._core import Scorer
-from hazure._core.missing import fill_gaps
+from hazure.scorers._decomposition import regular_frequency, residual_score
 
 if TYPE_CHECKING:
     from hazure._core import TimeSeries
@@ -24,18 +22,6 @@ _NS_PER_DAY: Final = 86_400_000_000_000
 
 #: Days in a week, the cycle a daily series is assumed to carry.
 _DAYS_PER_WEEK: Final = 7
-
-
-# ---------------------------------------------------------------------------
-# shared machinery
-# ---------------------------------------------------------------------------
-
-_IRREGULAR: Final = (
-    "{name} needs a regular time axis, because a period counted in "
-    "observations only lines up with a cycle when observations are evenly "
-    "spaced; this series has an irregular or unknown sampling interval. "
-    "Resample it first."
-)
 
 
 class StlResidualScorer(Scorer):
@@ -125,71 +111,7 @@ class StlResidualScorer(Scorer):
         options: dict[str, Any] = {"period": period, "robust": self.robust}
         if self.seasonal is not None:
             options["seasonal"] = int(self.seasonal)
-        return _residual_score(ts, "STL", options)
-
-
-def _residual_score(ts: TimeSeries, model: str, options: dict[str, Any]) -> TimeSeries:
-    """Decompose a series and return the magnitude of the remainder.
-
-    Parameters
-    ----------
-    ts
-        Univariate input.
-    model
-        ``"STL"`` or ``"MSTL"``, the ``statsmodels`` class to use.
-    options
-        Keyword arguments for that class.
-
-    Returns
-    -------
-    TimeSeries
-        Absolute residuals, NaN where the input was missing.
-
-    Raises
-    ------
-    ImportError
-        ``statsmodels`` is not installed.
-    """
-    column = ts.values[:, 0]
-    missing = np.isnan(column)
-    if bool(missing.all()) or ts.n_rows == 0:
-        # Nothing to decompose, and no residual to report.
-        return ts.wrap(np.full(ts.n_rows, np.nan))
-
-    decompose = _statsmodels_class(model)
-    dense = fill_gaps(column, missing)
-    residual = np.abs(np.asarray(decompose(dense, **options).fit().resid, dtype=float))
-    residual[missing] = np.nan
-    return ts.wrap(residual)
-
-
-def _statsmodels_class(model: str) -> Any:
-    """Import a ``statsmodels`` decomposition class lazily.
-
-    Parameters
-    ----------
-    model
-        ``"STL"`` or ``"MSTL"``.
-
-    Returns
-    -------
-    Any
-        The class.
-
-    Raises
-    ------
-    ImportError
-        ``statsmodels`` is not installed.
-    """
-    try:
-        from statsmodels.tsa.seasonal import MSTL, STL
-    except ImportError as exc:  # pragma: no cover - exercised by the extras job
-        msg = (
-            f"{model} decomposition needs statsmodels. Install it with "
-            f"`pip install hazure[stats]`."
-        )
-        raise ImportError(msg) from exc
-    return STL if model == "STL" else MSTL
+        return residual_score(ts, "STL", options)
 
 
 def _resolve_period(ts: TimeSeries, period: int | None, name: str) -> int:
@@ -215,9 +137,7 @@ def _resolve_period(ts: TimeSeries, period: int | None, name: str) -> int:
         The time axis is irregular, the given period is below 2, or none was
         given and the sampling interval implies none.
     """
-    if ts.freq is None:
-        msg = _IRREGULAR.format(name=name)
-        raise ValueError(msg)
+    freq = regular_frequency(ts, name)
     if period is not None:
         if period < 2:
             msg = f"period must be at least 2 observations, got {period}."
@@ -227,13 +147,13 @@ def _resolve_period(ts: TimeSeries, period: int | None, name: str) -> int:
     # The conventional cycle for a series sampled this often: a day for anything
     # finer than daily, a week for daily data. Anything else is too ambiguous to
     # guess at, and guessing wrong is worse than asking.
-    if _NS_PER_DAY % ts.freq == 0 and ts.freq < _NS_PER_DAY:
-        return int(_NS_PER_DAY // ts.freq)
-    if ts.freq == _NS_PER_DAY:
+    if _NS_PER_DAY % freq == 0 and freq < _NS_PER_DAY:
+        return int(_NS_PER_DAY // freq)
+    if freq == _NS_PER_DAY:
         return _DAYS_PER_WEEK
     msg = (
         f"{name} could not infer a period from a sampling interval of "
-        f"{ts.freq} ns: a daily cycle would not be a whole number of "
+        f"{freq} ns: a daily cycle would not be a whole number of "
         f"observations. Pass period=... explicitly."
     )
     raise ValueError(msg)

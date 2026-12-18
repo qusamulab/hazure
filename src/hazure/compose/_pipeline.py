@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from hazure.compose._base import (
     SOURCE,
@@ -15,7 +15,7 @@ from hazure.compose._graph import Graph, Node
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from hazure._core.component import Component
+    from hazure._core.component import Component, Step
     from hazure._core.series import TimeSeries
 
 
@@ -65,9 +65,7 @@ class Pipeline(_Composite):
     """
 
     def __init__(self, steps: Sequence[tuple[str, Component]]) -> None:
-        # Stored loosely so the runtime type check below is meaningful: callers
-        # reach this constructor from untyped code more often than not.
-        self.steps: list[tuple[str, Any]] = list(steps)
+        self.steps = list(steps)
         self._validate()
 
     def _validate(self) -> None:
@@ -82,28 +80,24 @@ class Pipeline(_Composite):
     @property
     def terminal(self) -> Component:
         """The last step's component."""
-        end: Component = self.steps[-1][1]
-        return end
+        return self.steps[-1][1]
 
     def named_steps(self) -> dict[str, Component]:
         """Return the steps as a mapping, for reaching a fitted sub-component."""
         return dict(self.steps)
 
     def _parts(self) -> dict[str, Component]:
-        return dict(self.steps)
+        return self.named_steps()
 
     def _learn(self, ts: TimeSeries) -> None:
-        """Fit each step on the output of the one before it."""
         self._validate()
-        current = ts
-        for _, component in self.steps:
-            current = component.fit(current).run(current)
+        super()._learn(ts)
 
-    def _compute(self, ts: TimeSeries) -> TimeSeries:
-        current = ts
-        for _, component in self.steps:
-            current = component.run(current)
-        return current
+    def _execute(self, ts: TimeSeries, step: Step) -> TimeSeries:
+        """Feed each step the output of its predecessor."""
+        for name, component in self.steps:
+            ts = step(name, component, ts)
+        return ts
 
     def summary(self) -> str:
         """Return a plain-text description of the chain.

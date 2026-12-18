@@ -128,8 +128,10 @@ def parse_duration(spec: str | np.timedelta64 | timedelta) -> int:
         )
         raise ValueError(msg)
 
-    count = float(match["count"]) if match["count"] is not None else 1.0
-    nanoseconds = round(count * _DURATION_UNITS[key])
+    # An integer nanosecond count can exceed the exact range of a float.
+    count = match["count"] or "1"
+    scale = _DURATION_UNITS[key]
+    nanoseconds = round(float(count) * scale) if "." in count else int(count) * scale
     if nanoseconds <= 0:
         msg = f"Duration {spec!r} must be positive."
         raise ValueError(msg)
