@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Self
 
+from hazure._core.component import run_step
 from hazure._core.series import TimeSeries
 from hazure.compose._base import (
     SOURCE,
@@ -14,9 +15,9 @@ from hazure.compose._base import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Iterable, Iterator, Mapping, Sequence
 
-    from hazure._core.component import Component
+    from hazure._core.component import Component, Step
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,7 +222,7 @@ class Graph(_Composite):
         return self._by_name()[plan.terminal].model
 
     def _parts(self) -> dict[str, Component]:
-        return {node.name: node.model for node in self.nodes}
+        return self.named_nodes()
 
     def named_nodes(self) -> dict[str, Component]:
         """Return the nodes as a mapping, for reaching a fitted sub-component."""
@@ -295,41 +296,19 @@ class Graph(_Composite):
         ]
         return labelled[0].join(*labelled[1:])
 
-    def _execute(
-        self, ts: TimeSeries, step: Callable[[Node, TimeSeries], TimeSeries]
-    ) -> dict[str, TimeSeries]:
-        """Walk the graph in dependency order, returning what every node made.
-
-        Fitting and running differ only in what happens at each node, so they
-        share the walk and pass their own ``step`` — which keeps the source, the
-        ordering and the input-gathering described in exactly one place.
-
-        Parameters
-        ----------
-        ts
-            The graph's input, which enters as the node named :data:`SOURCE`.
-        step
-            What to do at each node: :func:`_fit_and_run` or :func:`_run`.
-
-        Returns
-        -------
-        dict
-            Every node's output, keyed by name, including the source.
-        """
+    def _walk(self, ts: TimeSeries, step: Step) -> dict[str, TimeSeries]:
+        """Collect every result in dependency order, including the source."""
         plan = self._resolve()
         lookup = self._by_name()
-        produced: dict[str, TimeSeries] = {SOURCE: ts}
+        produced = {SOURCE: ts}
         for name in plan.order:
             node = lookup[name]
-            produced[name] = step(node, self._gather(node, produced))
+            produced[name] = step(name, node.model, self._gather(node, produced))
         return produced
 
-    def _learn(self, ts: TimeSeries) -> None:
-        """Fit every node in dependency order, on its own resolved input."""
-        self._execute(ts, _fit_and_run)
-
-    def _compute(self, ts: TimeSeries) -> TimeSeries:
-        return self._execute(ts, _run)[self._resolve().terminal]
+    def _execute(self, ts: TimeSeries, step: Step) -> TimeSeries:
+        """Return the output of the graph's single terminal node."""
+        return self._walk(ts, step)[self._resolve().terminal]
 
     def trace(self, data: Any) -> dict[str, Any]:
         """Run the graph and return every node's output, not just the last.
@@ -357,7 +336,7 @@ class Graph(_Composite):
             msg = "Fit the Graph before tracing it."
             raise RuntimeError(msg)
 
-        produced = self._execute(TimeSeries.from_any(data), _run)
+        produced = self._walk(TimeSeries.from_any(data), run_step)
         return {name: series.to_native() for name, series in produced.items()}
 
     # -- description --------------------------------------------------------
@@ -414,13 +393,3 @@ class Graph(_Composite):
 
     def __iter__(self) -> Iterator[Node]:
         return iter(self.nodes)
-
-
-def _fit_and_run(node: Node, incoming: TimeSeries) -> TimeSeries:
-    """Fit a node's component, then run it."""
-    return node.model.fit(incoming).run(incoming)
-
-
-def _run(node: Node, incoming: TimeSeries) -> TimeSeries:
-    """Run a node's component on its resolved input."""
-    return node.model.run(incoming)

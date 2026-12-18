@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
@@ -20,6 +21,31 @@ _UNIT_TO_NS: dict[str, int] = {
 
 
 _TimeUnit = Literal["s", "ms", "us", "ns"]
+
+
+def _timestamp_to_ns(value: Any) -> int:
+    """Convert one timestamp to UTC nanoseconds."""
+    if isinstance(value, np.datetime64):
+        return int(value.astype("datetime64[ns]").astype(np.int64))
+    if isinstance(value, int | np.integer):
+        return int(value)
+    # A pandas Timestamp is a datetime subclass, so ask it for the UTC instant
+    # before the datetime branch below truncates its sub-microsecond digits.
+    to_datetime64 = getattr(value, "to_datetime64", None)
+    if callable(to_datetime64):
+        return _timestamp_to_ns(to_datetime64())
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            value = value.astimezone(UTC).replace(tzinfo=None)
+        return _timestamp_to_ns(np.datetime64(value))
+    if isinstance(value, date | str):
+        return _timestamp_to_ns(np.datetime64(value))
+    msg = (
+        f"Cannot read {value!r} as a timestamp. Pass a datetime, a "
+        f"numpy.datetime64, a pandas Timestamp, an ISO 8601 string, or an int "
+        f"of UTC nanoseconds."
+    )
+    raise TypeError(msg)
 
 
 def _as_epoch_ns(values: NDArray[Any]) -> NDArray[np.int64]:

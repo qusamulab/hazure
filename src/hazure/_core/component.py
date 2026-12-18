@@ -26,12 +26,20 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
 
-from hazure._core.fanout import fit_columns, join_all, resolve_input, run_columns
+from hazure._core.fanout import (
+    column_inputs,
+    fit_columns,
+    join_all,
+    join_columns,
+    resolve_input,
+)
 from hazure._core.persist import Persistent
 from hazure._core.series import TimeSeries
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
+
+    Step = Callable[[str, "Component", TimeSeries], TimeSeries]
 
 __all__ = [
     "Aggregator",
@@ -219,7 +227,10 @@ class Component(Persistent, ABC):
         model, ts = resolve_input(self, ts)
         if model.is_multivariate or ts.is_univariate:
             return model._compute(ts)
-        return run_columns(model, model._column_models, ts)
+        return join_columns(
+            (name, child._compute(column))
+            for name, child, column in column_inputs(model, ts)
+        )
 
     # -- native-facing plumbing --------------------------------------------
 
@@ -231,6 +242,11 @@ class Component(Persistent, ABC):
         """Fit on native input, then apply to it."""
         ts = TimeSeries.from_any(data)
         return self.fit(ts).run(ts).to_native()
+
+
+def run_step(name: str, component: Component, ts: TimeSeries) -> TimeSeries:
+    """Run a named child during normal execution of a composite model."""
+    return component.run(ts)
 
 
 class Scorer(Component):

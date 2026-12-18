@@ -216,6 +216,23 @@ def test_a_duration_of_zero_is_refused() -> None:
         Stream(detector, history="0h")
 
 
+@pytest.mark.parametrize(
+    "duration", [timedelta(0), timedelta(seconds=-1), np.timedelta64(0, "ns")]
+)
+def test_non_positive_typed_durations_are_refused(duration: Any) -> None:
+    with pytest.raises(ValueError, match="must be positive"):
+        Stream(FixedThreshold(high=5), history=duration)
+
+
+def test_a_numpy_duration_remains_a_time_span_after_storage() -> None:
+    stream = Stream(FixedThreshold(high=5), history=np.timedelta64(3, "ns"))
+    stream.update_many(TimeSeries.from_arrays(np.arange(5), np.arange(5.0)))
+    np.testing.assert_array_equal(stream.buffer.time, [1, 2, 3, 4])
+    restored = Stream.from_dict(json.loads(json.dumps(stream.to_dict())))
+    restored.update(7, 2.0)
+    np.testing.assert_array_equal(restored.buffer.time, [4, 7])
+
+
 def test_a_numpy_integer_counts_as_a_count_of_samples() -> None:
     _, detector = spiky()
     stream = Stream(detector, history=np.int64(24))
@@ -559,6 +576,27 @@ def test_update_many_accepts_an_empty_batch() -> None:
 
     assert len(verdicts) == 0
     assert stream.n_seen == 100
+
+
+@pytest.mark.parametrize(
+    ("history", "expected"),
+    [(3, [6, 9, 12, 15]), ("3ns", [6, 9, 12, 6])],
+)
+def test_each_prefix_sees_only_its_own_retained_history(
+    history: int | str, expected: list[int]
+) -> None:
+    def buffer_sum(values: np.ndarray) -> np.ndarray:
+        return np.full(len(values), values.sum())
+
+    stream = Stream(CustomizedTransformer(buffer_sum), history=history)
+    past = TimeSeries.from_arrays(np.array([0, 1]), np.array([1, 2]))
+    stream.prime(past, check=False)
+    assert not np.shares_memory(stream.buffer.time, past.time)
+    batch = TimeSeries.from_arrays(np.array([2, 4, 5, 12]), np.arange(3.0, 7.0))
+    result = stream.update_many(batch)
+    np.testing.assert_array_equal(result.values[:, 0], expected)
+    assert not np.shares_memory(stream.buffer.time, batch.time)
+    assert not np.shares_memory(stream.buffer.values, batch.values)
 
 
 def test_a_failed_chunk_can_be_corrected_and_retried() -> None:

@@ -10,7 +10,7 @@ import numpy as np
 
 from hazure._core import Persistent, TimeSeries, parse_duration
 from hazure._core.missing import as_flags
-from hazure.events.interval import _timestamp_to_ns
+from hazure._core.time import _timestamp_to_ns
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
